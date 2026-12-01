@@ -41,13 +41,81 @@ func getKeysFromFiles(t *testing.T) ([]age.Identity, []age.Recipient) {
 	}
 
 	// Parse key files for recipients
-	recs, err := age.ParseRecipients(recFile)
+	recs, err := age.ParseRecipients(recFile) //nolint:staticcheck // test fixtures use X25519 keys
 
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	return ids, recs
+}
+
+func getPostQuantumKeysFromFiles(t *testing.T) ([]age.Identity, []age.Recipient) {
+	idBytes, err := os.ReadFile("./testdata/age-pq.key")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recBytes, err := os.ReadFile("./testdata/age-pq.pub")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := age.ParseIdentities(bytes.NewReader(idBytes))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	recs, err := age.ParsePostQuantumRecipients(bytes.NewReader(recBytes))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return ids, recs
+}
+
+func TestPostQuantumKeys(t *testing.T) {
+	ids, recs := getPostQuantumKeysFromFiles(t)
+	x25519Ids, _ := getKeysFromFiles(t)
+
+	d1 := struct {
+		Data String `yaml:"data"`
+	}{
+		Data: NewString("this is a post-quantum test", recs),
+	}
+
+	d1Bytes, err := yaml.Marshal(&d1)
+
+	Convey("Marshal should not return error", t, FailureHalts, func() {
+		So(err, ShouldBeNil)
+		So(string(d1Bytes), ShouldContainSubstring, armor.Header)
+		So(string(d1Bytes), ShouldContainSubstring, armor.Footer)
+	})
+
+	Convey("Unmarshal with the post-quantum identity should round-trip", t, func() {
+		d2 := struct {
+			Data string `yaml:"data"`
+		}{}
+
+		err := yaml.Unmarshal(d1Bytes, &Wrapper{Value: &d2, Identities: ids})
+
+		So(err, ShouldBeNil)
+		So(d2.Data, ShouldEqual, d1.Data.String())
+	})
+
+	Convey("Unmarshal with X25519 identities only should fail", t, func() {
+		d3 := struct {
+			Data string `yaml:"data"`
+		}{}
+
+		err := yaml.Unmarshal(d1Bytes, &Wrapper{Value: &d3, Identities: x25519Ids})
+
+		So(err, ShouldNotBeNil)
+	})
 }
 
 func TestSimpleData(t *testing.T) {
