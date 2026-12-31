@@ -62,15 +62,13 @@ func (w Wrapper) decode(node *yaml.Node) (*yaml.Node, error) {
 
 	// Recurse into sequence types
 	if node.Kind == yaml.DocumentNode || node.Kind == yaml.SequenceNode || node.Kind == yaml.MappingNode {
-		var err error
-
-		if len(node.Content) > 0 {
-			for i := range node.Content {
-				node.Content[i], err = w.decode(node.Content[i])
-				if err != nil {
-					return nil, err
-				}
+		for i := range node.Content {
+			// Don't drop the original node on error.
+			decoded, err := w.decode(node.Content[i])
+			if err != nil {
+				return nil, err
 			}
+			node.Content[i] = decoded
 		}
 	}
 
@@ -112,12 +110,12 @@ func (w Wrapper) decode(node *yaml.Node) (*yaml.Node, error) {
 		return node, nil
 	}
 
-	if w.ForceNoTag {
-		node.Tag = ""
-	}
-
 	// Check the absence of armored age header and footer
 	if w.NoDecrypt || !isArmoredAgeFile(node.Value) {
+		if w.ForceNoTag {
+			node.Tag = ""
+		}
+
 		return node, nil
 	}
 
@@ -140,7 +138,7 @@ func (w Wrapper) decode(node *yaml.Node) (*yaml.Node, error) {
 	_, err = buf.ReadFrom(decryptedReader)
 
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %s", ErrUpstreamAgeError, err)
 	}
 
 	tempTag := node.Tag
@@ -186,15 +184,13 @@ func (w Wrapper) encode(node *yaml.Node) (*yaml.Node, error) {
 
 	// Recurse into sequence types
 	if node.Kind == yaml.DocumentNode || node.Kind == yaml.SequenceNode || node.Kind == yaml.MappingNode {
-		var err error
-
-		if len(node.Content) > 0 {
-			for i := range node.Content {
-				node.Content[i], err = w.encode(node.Content[i])
-				if err != nil {
-					return nil, err
-				}
+		for i := range node.Content {
+			// Don't drop the original node on error.
+			encoded, err := w.encode(node.Content[i])
+			if err != nil {
+				return nil, err
 			}
+			node.Content[i] = encoded
 		}
 
 		return node, nil
@@ -212,9 +208,12 @@ func (w Wrapper) encode(node *yaml.Node) (*yaml.Node, error) {
 	}
 
 	str := NewStringFromNode(node, w.Recipients)
-	nodeInterface, err := str.MarshalYAML()
+	encrypted, err := str.MarshalYAML()
+	if err != nil {
+		return nil, err
+	}
 
-	return nodeInterface.(*yaml.Node), err
+	return encrypted.(*yaml.Node), nil
 }
 
 // isArmoredAgeFile checks whether the value starts with the AGE armor.Header

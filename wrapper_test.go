@@ -2,6 +2,7 @@ package age
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1162,4 +1163,185 @@ qux: !crypto/age quux
 	Convey("Marshaled data not as expected", t, FailureHalts, func() {
 		So(string(b), ShouldEqual, want)
 	})
+}
+
+type failingRecipient struct{}
+
+func (failingRecipient) Wrap([]byte) ([]*age.Stanza, error) {
+	return nil, errors.New("recipient failure")
+}
+
+func TestEncryptionFailure(t *testing.T) {
+	for _, input := range []string{
+		"!crypto/age secret",
+		"foo: !crypto/age secret",
+		"foo:\n  - bar: !crypto/age:DoubleQuoted secret",
+	} {
+		var node yaml.Node
+		if err := yaml.Unmarshal([]byte(input), &node); err != nil {
+			t.Fatal(err)
+		}
+		before, err := yaml.Marshal(&node)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = yaml.Marshal(&Wrapper{
+			Value:      &node,
+			Recipients: []age.Recipient{failingRecipient{}},
+		})
+		if !errors.Is(err, ErrUpstreamAgeError) || !strings.Contains(err.Error(), "recipient failure") {
+			t.Errorf("%q: got error %v, want the one of the recipient", input, err)
+		}
+
+		// The document must be left untouched.
+		after, err := yaml.Marshal(&node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("%q: the document was modified: %q", input, after)
+		}
+	}
+}
+
+// failAfterRecipient fails once it has been used n times.
+type failAfterRecipient struct {
+	age.Recipient
+	n int
+}
+
+func (r *failAfterRecipient) Wrap(fileKey []byte) ([]*age.Stanza, error) {
+	if r.n == 0 {
+		return nil, errors.New("recipient failure")
+	}
+	r.n--
+	return r.Recipient.Wrap(fileKey)
+}
+
+func TestLaterEncryptionFailure(t *testing.T) {
+	identities, recipients := getKeysFromFiles(t)
+
+	var node yaml.Node
+	if err := yaml.Unmarshal([]byte("a: !crypto/age one\nb:\n  - !crypto/age two\n"), &Wrapper{Value: &node}); err != nil {
+		t.Fatal(err)
+	}
+	w := Wrapper{Value: &node, Recipients: []age.Recipient{&failAfterRecipient{recipients[0], 1}}}
+	if _, err := yaml.Marshal(&w); !errors.Is(err, ErrUpstreamAgeError) {
+		t.Fatalf("got error %v, want ErrUpstreamAgeError", err)
+	}
+
+	// The values before the failure stay encrypted, but nothing is lost, so
+	// encrypting the same document again works.
+	w.Recipients = recipients
+	out, err := yaml.Marshal(&w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		A string
+		B []string
+	}
+	if err := yaml.Unmarshal(out, &Wrapper{Value: &got, Identities: identities}); err != nil {
+		t.Fatal(err)
+	}
+	if got.A != "one" || len(got.B) != 1 || got.B[0] != "two" {
+		t.Errorf("got %+v", got)
+	}
+}
+
+func TestDecryptionFailure(t *testing.T) {
+	identities, recipients := getKeysFromFiles(t)
+	other, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, input := range []string{
+		"!crypto/age secret",
+		"foo: !crypto/age secret",
+		"foo:\n  - bar: !crypto/age:DoubleQuoted secret",
+	} {
+		for _, forceNoTag := range []bool{false, true} {
+			var node yaml.Node
+			if err := yaml.Unmarshal([]byte(input), &Wrapper{Value: &node}); err != nil {
+				t.Fatal(err)
+			}
+			encrypted, err := yaml.Marshal(&Wrapper{Value: &node, Recipients: recipients})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc yaml.Node
+			if err := yaml.Unmarshal(encrypted, &Wrapper{Value: &doc, NoDecrypt: true}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := yaml.Marshal(&doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var out yaml.Node
+			w := Wrapper{Value: &out, Identities: []age.Identity{other}, ForceNoTag: forceNoTag}
+			if err := w.UnmarshalYAML(&doc); !errors.Is(err, ErrUpstreamAgeError) {
+				t.Fatalf("%q: got error %v, want ErrUpstreamAgeError", input, err)
+			}
+
+			// The document must be left untouched, so that it can be decrypted
+			// with the right identity.
+			after, err := yaml.Marshal(&doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(before, after) {
+				t.Errorf("%q: the document was modified: %q", input, after)
+			}
+			w.Identities = identities
+			if err := w.UnmarshalYAML(&doc); err != nil {
+				t.Fatal(err)
+			}
+			decrypted, err := yaml.Marshal(&out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(decrypted), "secret") {
+				t.Errorf("%q: the retry returned %q", input, decrypted)
+			}
+			if forceNoTag && strings.Contains(string(decrypted), YAMLTag) {
+				t.Errorf("%q: the tag was not stripped: %q", input, decrypted)
+			}
+		}
+	}
+}
+
+func TestDecryptionCorruptedPayload(t *testing.T) {
+	identities, recipients := getKeysFromFiles(t)
+
+	buf := &bytes.Buffer{}
+	w, err := age.Encrypt(buf, recipients...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	buf.Bytes()[buf.Len()-1] ^= 1
+
+	armored := &bytes.Buffer{}
+	a := armor.NewWriter(armored)
+	if _, err := a.Write(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	node := yaml.Node{Kind: yaml.ScalarNode, Tag: YAMLTag, Value: armored.String()}
+	var out string
+	err = Wrapper{Value: &out, Identities: identities}.UnmarshalYAML(&node)
+	if !errors.Is(err, ErrUpstreamAgeError) {
+		t.Errorf("got error %v, want ErrUpstreamAgeError", err)
+	}
 }
